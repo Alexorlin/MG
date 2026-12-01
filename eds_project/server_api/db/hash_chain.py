@@ -23,7 +23,7 @@ def append_signature_to_chain(
     tsa_token: Optional[str] = None,
     tsa_timestamp: Optional[datetime] = None
 ) -> Signature:
-    """Додає новий запис підпису до геш-ланцюга аудиту із прив'язкою до попереднього блоку."""
+    """Додає новий запис до append-only журналу аудиту (HMAC-SHA256 Hash Chain)."""
     prev_hash = get_latest_signature_hash(db)
     now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
     tsa_ts_naive = tsa_timestamp.replace(tzinfo=None, microsecond=0) if tsa_timestamp else None
@@ -52,15 +52,23 @@ def append_signature_to_chain(
 
 
 def verify_chain_integrity(db: Session) -> Tuple[bool, str, Optional[int]]:
-    """Перевіряє цілісність послідовності prev_hash та record_hash у таблиці signatures."""
+    """Перевіряє цілісність та автентичність append-only ланцюга за HMAC-SHA256."""
     signatures = db.query(Signature).order_by(Signature.id.asc()).all()
 
     if not signatures:
         return True, "Журнал аудиту порожній. Цілісність не порушена.", None
 
     expected_prev = GENESIS_HASH
+    prev_id: Optional[int] = None
 
     for sig in signatures:
+        if prev_id is not None and sig.id != prev_id + 1:
+            return (
+                False,
+                f"КРИТИЧНО: Виявлено фізичне видалення записів у append-only журналі перед ID={sig.id}!",
+                sig.id
+            )
+
         if sig.prev_hash != expected_prev:
             return (
                 False,
@@ -73,11 +81,11 @@ def verify_chain_integrity(db: Session) -> Tuple[bool, str, Optional[int]]:
         if sig.record_hash != calculated_hash:
             return (
                 False,
-                f"КРИТИЧНО: Виявлено підміну даних усередині запису ID={sig.id}! "
-                f"Хеш вмісту було змінено (модифікація підпису/часу/документа).",
+                f"КРИТИЧНО: Виявлено підміну даних або невірний код автентифікації HMAC у записі ID={sig.id}!",
                 sig.id
             )
 
         expected_prev = sig.record_hash
+        prev_id = sig.id
 
-    return True, f"Успіх: Всі {len(signatures)} записів аудит-логу верифіковані. Підмін не виявлено.", None
+    return True, f"Успіх: Всі {len(signatures)} записів append-only аудит-логу верифіковані (HMAC-SHA256).", None

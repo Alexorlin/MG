@@ -1,28 +1,49 @@
 {
+  "environment": {
+    "cpu": "AMD Ryzen 7 5800H with Radeon Graphics",
+    "logical_cores": 16,
+    "ram_gb": 31.3,
+    "os": "Windows-11-10.0.26300-SP0",
+    "python_version": "3.13.5",
+    "cryptography_version": "47.0.0",
+    "openssl_version": "OpenSSL 4.0.0 14 Apr 2026"
+  },
   "key_metrics": {
     "RSA-2048": {
-      "keygen_ms": 65.226,
-      "priv_pem_bytes": 1708,
+      "keygen_mean_ms": 45.2231,
+      "keygen_std_ms": 27.1379,
+      "keygen_runs": 30,
+      "pem_load_mean_ms": 32.9636,
+      "priv_pem_bytes": 1704,
       "priv_enc_pem_bytes": 1886,
       "pub_pem_bytes": 451,
       "signature_bytes": 256
     },
     "RSA-4096": {
-      "keygen_ms": 576.809,
-      "priv_pem_bytes": 3268,
+      "keygen_mean_ms": 417.679,
+      "keygen_std_ms": 240.207,
+      "keygen_runs": 15,
+      "pem_load_mean_ms": 232.3308,
+      "priv_pem_bytes": 3272,
       "priv_enc_pem_bytes": 3446,
       "pub_pem_bytes": 800,
       "signature_bytes": 512
     },
     "ECDSA": {
-      "keygen_ms": 0.4,
+      "keygen_mean_ms": 0.0317,
+      "keygen_std_ms": 0.0021,
+      "keygen_runs": 200,
+      "pem_load_mean_ms": 0.0256,
       "priv_pem_bytes": 241,
       "priv_enc_pem_bytes": 412,
       "pub_pem_bytes": 178,
       "signature_bytes": 72
     },
     "Ed25519": {
-      "keygen_ms": 0.078,
+      "keygen_mean_ms": 0.0421,
+      "keygen_std_ms": 0.0036,
+      "keygen_runs": 200,
+      "pem_load_mean_ms": 0.0353,
       "priv_pem_bytes": 119,
       "priv_enc_pem_bytes": 302,
       "pub_pem_bytes": 113,
@@ -32,89 +53,169 @@
   "performance_by_size": {
     "10 KB": {
       "RSA-2048": {
-        "sign_ms": 34.464,
-        "verify_ms": 0.283,
+        "runs": 200,
+        "sign_mean_ms": 0.5638,
+        "sign_std_ms": 0.0671,
+        "sign_median_ms": 0.5479,
+        "verify_mean_ms": 0.0324,
+        "verify_std_ms": 0.0014,
+        "verify_median_ms": 0.0321,
         "valid": true
       },
       "RSA-4096": {
-        "sign_ms": 234.895,
-        "verify_ms": 0.109,
+        "runs": 200,
+        "sign_mean_ms": 3.7283,
+        "sign_std_ms": 0.2065,
+        "sign_median_ms": 3.6836,
+        "verify_mean_ms": 0.0758,
+        "verify_std_ms": 0.0038,
+        "verify_median_ms": 0.0749,
         "valid": true
       },
       "ECDSA": {
-        "sign_ms": 0.082,
-        "verify_ms": 0.095,
+        "runs": 200,
+        "sign_mean_ms": 0.032,
+        "sign_std_ms": 0.0016,
+        "sign_median_ms": 0.0317,
+        "verify_mean_ms": 0.0688,
+        "verify_std_ms": 0.0041,
+        "verify_median_ms": 0.0676,
         "valid": true
       },
       "Ed25519": {
-        "sign_ms": 0.091,
-        "verify_ms": 0.113,
+        "runs": 200,
+        "sign_mean_ms": 0.0563,
+        "sign_std_ms": 0.0034,
+        "sign_median_ms": 0.0556,
+        "verify_mean_ms": 0.1088,
+        "verify_std_ms": 0.0014,
+        "verify_median_ms": 0.1084,
         "valid": true
       }
     },
     "1 MB": {
       "RSA-2048": {
-        "sign_ms": 34.655,
-        "verify_ms": 0.582,
+        "runs": 100,
+        "sign_mean_ms": 1.09,
+        "sign_std_ms": 0.062,
+        "sign_median_ms": 1.076,
+        "verify_mean_ms": 0.5597,
+        "verify_std_ms": 0.0084,
+        "verify_median_ms": 0.5574,
         "valid": true
       },
       "RSA-4096": {
-        "sign_ms": 236.816,
-        "verify_ms": 0.639,
+        "runs": 100,
+        "sign_mean_ms": 4.251,
+        "sign_std_ms": 0.1953,
+        "sign_median_ms": 4.2115,
+        "verify_mean_ms": 0.6042,
+        "verify_std_ms": 0.0111,
+        "verify_median_ms": 0.6008,
         "valid": true
       },
       "ECDSA": {
-        "sign_ms": 0.615,
-        "verify_ms": 0.622,
+        "runs": 100,
+        "sign_mean_ms": 0.5628,
+        "sign_std_ms": 0.01,
+        "sign_median_ms": 0.5597,
+        "verify_mean_ms": 0.5963,
+        "verify_std_ms": 0.0122,
+        "verify_median_ms": 0.5926,
         "valid": true
       },
       "Ed25519": {
-        "sign_ms": 2.314,
-        "verify_ms": 1.251,
+        "runs": 100,
+        "sign_mean_ms": 2.2961,
+        "sign_std_ms": 0.1148,
+        "sign_median_ms": 2.2692,
+        "verify_mean_ms": 1.2268,
+        "verify_std_ms": 0.0382,
+        "verify_median_ms": 1.217,
         "valid": true
       }
     },
     "10 MB": {
       "RSA-2048": {
-        "sign_ms": 39.399,
-        "verify_ms": 5.177,
+        "runs": 50,
+        "sign_mean_ms": 5.8915,
+        "sign_std_ms": 0.0761,
+        "sign_median_ms": 5.879,
+        "verify_mean_ms": 5.3822,
+        "verify_std_ms": 0.062,
+        "verify_median_ms": 5.3734,
         "valid": true
       },
       "RSA-4096": {
-        "sign_ms": 238.13,
-        "verify_ms": 5.343,
+        "runs": 50,
+        "sign_mean_ms": 9.0681,
+        "sign_std_ms": 0.2196,
+        "sign_median_ms": 9.023,
+        "verify_mean_ms": 5.401,
+        "verify_std_ms": 0.0254,
+        "verify_median_ms": 5.3984,
         "valid": true
       },
       "ECDSA": {
-        "sign_ms": 5.451,
-        "verify_ms": 5.623,
+        "runs": 50,
+        "sign_mean_ms": 5.3615,
+        "sign_std_ms": 0.0229,
+        "sign_median_ms": 5.3557,
+        "verify_mean_ms": 5.3863,
+        "verify_std_ms": 0.042,
+        "verify_median_ms": 5.388,
         "valid": true
       },
       "Ed25519": {
-        "sign_ms": 23.206,
-        "verify_ms": 11.972,
+        "runs": 50,
+        "sign_mean_ms": 22.5867,
+        "sign_std_ms": 0.126,
+        "sign_median_ms": 22.5726,
+        "verify_mean_ms": 11.3767,
+        "verify_std_ms": 0.1786,
+        "verify_median_ms": 11.343,
         "valid": true
       }
     },
     "50 MB": {
       "RSA-2048": {
-        "sign_ms": 61.858,
-        "verify_ms": 26.791,
+        "runs": 30,
+        "sign_mean_ms": 27.1232,
+        "sign_std_ms": 0.1675,
+        "sign_median_ms": 27.0619,
+        "verify_mean_ms": 26.5527,
+        "verify_std_ms": 0.1153,
+        "verify_median_ms": 26.5031,
         "valid": true
       },
       "RSA-4096": {
-        "sign_ms": 261.654,
-        "verify_ms": 26.826,
+        "runs": 30,
+        "sign_mean_ms": 30.2274,
+        "sign_std_ms": 0.2012,
+        "sign_median_ms": 30.1763,
+        "verify_mean_ms": 26.5802,
+        "verify_std_ms": 0.0597,
+        "verify_median_ms": 26.5685,
         "valid": true
       },
       "ECDSA": {
-        "sign_ms": 26.882,
-        "verify_ms": 27.667,
+        "runs": 30,
+        "sign_mean_ms": 26.6096,
+        "sign_std_ms": 0.1284,
+        "sign_median_ms": 26.5721,
+        "verify_mean_ms": 26.5494,
+        "verify_std_ms": 0.0358,
+        "verify_median_ms": 26.542,
         "valid": true
       },
       "Ed25519": {
-        "sign_ms": 136.381,
-        "verify_ms": 57.895,
+        "runs": 30,
+        "sign_mean_ms": 117.9054,
+        "sign_std_ms": 10.603,
+        "sign_median_ms": 113.594,
+        "verify_mean_ms": 56.7558,
+        "verify_std_ms": 0.8498,
+        "verify_median_ms": 56.3572,
         "valid": true
       }
     }

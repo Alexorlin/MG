@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from db.database import auto_migrate_schema
 from db import models
-from db.hash_chain import GENESIS_HASH, append_signature_to_chain, verify_chain_integrity
+from db.hash_chain import append_signature_to_chain, verify_chain_integrity
 from core.verify_logic import verify_signature, verify_document_with_certificate, verify_multisignature
 from core.tsa_service import get_tsa
 from core.ca_manager import get_ca
@@ -19,14 +19,33 @@ from api.endpoints_auth import get_current_user, get_db
 router = APIRouter(prefix="/docs", tags=["Документи, Підпис та Аудит"])
 
 
-@router.post("/verify-and-save", summary="Перевірити підпис, отримати штамп TSA та зберегти в геш-ланцюг")
+@router.post("/tsa/stamp", summary="Отримати позначку часу ASN.1 DER TimeStampToken (RFC 3161) під час підписання")
+def create_tsa_stamp(signature_b64: str = Form(...)):
+    """Формує підписаний службою часу ASN.1 DER TimeStampToken безпосередньо в момент накладання ЕЦП."""
+    try:
+        sig_bytes = base64.b64decode(signature_b64)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Некоректні дані підпису в кодуванні Base64.")
+
+    tsa = get_tsa()
+    token_b64, tsa_dt, serial_num = tsa.create_timestamp_token(sig_bytes)
+    return {
+        "status": "stamped",
+        "tsa_token_b64": token_b64,
+        "tsa_timestamp": tsa_dt.isoformat(),
+        "serial_number": str(serial_num)
+    }
+
+
+@router.post("/verify-and-save", summary="Перевірити підпис і токен часу TSA та зберегти в append-only геш-ланцюг")
 async def verify_and_save_document(
     file: UploadFile = File(...),
     signature_file: UploadFile = File(...),
+    tsa_token_file: Optional[UploadFile] = File(None),
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Верифікація відокремленого ЕЦП, формування позначки часу TSA та запис у геш-ланцюг БД."""
+    """Верифікація відокремленого ЕЦП, перевірка штампа часу TSA та запис у append-only HMAC-SHA256 ланцюг БД."""
     doc_bytes = await file.read()
     sig_bytes = await signature_file.read()
 
@@ -55,6 +74,10 @@ async def verify_and_save_document(
     db_doc = db.query(models.Document).filter(models.Document.file_hash == file_hash).first()
 
     if db_doc:
+        if db_doc.is_deleted and db_doc.owner_id == current_user.id:
+            db_doc.is_deleted = False
+            db.commit()
+
         existing_sig = db.query(models.Signature).filter(
             models.Signature.document_id == db_doc.id,
             models.Signature.user_id == current_user.id
@@ -86,20 +109,35 @@ async def verify_and_save_document(
                 "tsa_timestamp": orig_tsa_time
             }
 
-    tsa_token_b64, tsa_dt, _ = tsa.create_timestamp_token(sig_bytes)
+    tsa_token_b64 = None
+    tsa_dt = None
+    if tsa_token_file is not None:
+        raw_tsr = await tsa_token_file.read()
+        if raw_tsr:
+            candidate_b64 = base64.b64encode(raw_tsr).decode("ascii")
+            ok_tsa, reason_tsa, tsa_details = tsa.verify_timestamp_token(candidate_b64, sig_bytes)
+            if not ok_tsa:
+                raise HTTPException(status_code=400, detail=f"❌ Недійсний токен часу підписання (.tsr): {reason_tsa}")
+            tsa_token_b64 = candidate_b64
+            tsa_dt = tsa_details["timestamp_dt"]
+
+    if not tsa_token_b64 or not tsa_dt:
+        tsa_token_b64, tsa_dt, _ = tsa.create_timestamp_token(sig_bytes)
 
     if not db_doc:
         db_doc = models.Document(
             filename=file.filename,
             file_hash=file_hash,
             file_size=len(doc_bytes),
-            owner_id=current_user.id
+            owner_id=current_user.id,
+            is_deleted=False
         )
         db.add(db_doc)
         db.commit()
         db.refresh(db_doc)
 
-    upload_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
+    default_uploads = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
+    upload_dir = os.environ.get("EDS_UPLOAD_DIR", default_uploads)
     os.makedirs(upload_dir, exist_ok=True)
     file_path = os.path.join(upload_dir, f"{db_doc.id}_{db_doc.filename}")
     if not os.path.exists(file_path):
@@ -119,7 +157,7 @@ async def verify_and_save_document(
 
     return {
         "status": "success",
-        "message": f"✅ Документ '{file.filename}' вперше перевірено, засвідчено TSA та збережено в ланцюг аудиту!",
+        "message": f"✅ Документ '{file.filename}' перевірено, штамп RFC 3161 підтверджено та збережено в append-only ланцюг аудиту!",
         "document_id": db_doc.id,
         "signature_id": new_sig.id,
         "algorithm": algo,
@@ -136,10 +174,11 @@ async def sign_multisig_on_server(
     certificate_pem: str = Form(...),
     role: str = Form("Автор документа"),
     allowed_signers: Optional[str] = Form(None),
+    tsa_token_b64: Optional[str] = Form(None),
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Додавання підпису учасника до колективного мультипідпису документа з перевіркою ACL, X.509 та CRL."""
+    """Додавання підпису учасника до колективного мультипідпису документа з перевіркою ACL, X.509, CRL та TSA."""
     doc_bytes = await file.read()
     try:
         sig_bytes = base64.b64decode(signature_b64)
@@ -217,12 +256,14 @@ async def sign_multisig_on_server(
             file_hash=file_hash,
             file_size=len(doc_bytes),
             owner_id=current_user.id,
-            allowed_signers=",".join(signers_list)
+            allowed_signers=",".join(signers_list),
+            is_deleted=False
         )
         db.add(db_doc)
         db.commit()
         db.refresh(db_doc)
     else:
+        db_doc.is_deleted = False
         if db_doc.allowed_signers:
             allowed_list = [x.strip() for x in db_doc.allowed_signers.split(",") if x.strip()]
             if db_doc.owner_id == current_user.id and extra_signers:
@@ -246,14 +287,24 @@ async def sign_multisig_on_server(
                     signers_list.append(s_name)
             db_doc.allowed_signers = ",".join(signers_list)
 
-    upload_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
+    default_uploads = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
+    upload_dir = os.environ.get("EDS_UPLOAD_DIR", default_uploads)
     os.makedirs(upload_dir, exist_ok=True)
     file_path = os.path.join(upload_dir, f"{db_doc.id}_{db_doc.filename}")
     if not os.path.exists(file_path):
         with open(file_path, "wb") as buffer:
             buffer.write(doc_bytes)
 
-    tsa_token_b64, tsa_dt, _ = tsa.create_timestamp_token(sig_bytes)
+    verified_tsa_b64 = None
+    tsa_dt = None
+    if tsa_token_b64:
+        ok_tsa, _, tsa_details = tsa.verify_timestamp_token(tsa_token_b64, sig_bytes)
+        if ok_tsa:
+            verified_tsa_b64 = tsa_token_b64
+            tsa_dt = tsa_details["timestamp_dt"]
+
+    if not verified_tsa_b64 or not tsa_dt:
+        verified_tsa_b64, tsa_dt, _ = tsa.create_timestamp_token(sig_bytes)
 
     container = None
     if db_doc.multisig_json:
@@ -279,8 +330,8 @@ async def sign_multisig_on_server(
         "role": role,
         "certificate_pem": active_cert_pem,
         "signature_b64": signature_b64,
-        "signed_at": datetime.now(timezone.utc).isoformat(),
-        "tsa_token_b64": tsa_token_b64
+        "signed_at": tsa_dt.isoformat(),
+        "tsa_token_b64": verified_tsa_b64
     }
 
     existing_sigs = container.get("signatures", [])
@@ -310,7 +361,7 @@ async def sign_multisig_on_server(
             signature_data=signature_b64,
             algorithm=f"{algo} (MultiSig)",
             is_valid=True,
-            tsa_token=tsa_token_b64,
+            tsa_token=verified_tsa_b64,
             tsa_timestamp=tsa_dt
         )
 
@@ -320,7 +371,7 @@ async def sign_multisig_on_server(
 
     return {
         "status": "success",
-        "message": f"✅ Мультипідпис ({current_user.username} — {role}) перевірено через Root CA, засвідчено TSA та збережено в БД!",
+        "message": f"✅ Мультипідпис ({current_user.username} — {role}) перевірено через Root CA, засвідчено TSA (RFC 3161) та збережено в БД!",
         "document_id": db_doc.id,
         "signature_id": chain_sig.id,
         "total_signatures": len(existing_sigs),
@@ -398,9 +449,9 @@ async def verify_multisig_endpoint(
     }
 
 
-@router.get("/audit/verify-chain", summary="Перевірити цілісність журналу аудиту (Hash Chain)")
+@router.get("/audit/verify-chain", summary="Перевірити цілісність append-only журналу аудиту (HMAC-SHA256)")
 def audit_verify_chain(db: Session = Depends(get_db)):
-    """Послідовна перевірка цілісності криптографічного геш-ланцюга записів у таблиці signatures."""
+    """Послідовна перевірка неперервності та кодів автентифікації HMAC-SHA256 у таблиці signatures."""
     is_valid, message, broken_id = verify_chain_integrity(db)
     return {
         "is_valid": is_valid,
@@ -409,13 +460,13 @@ def audit_verify_chain(db: Session = Depends(get_db)):
     }
 
 
-@router.get("/my-documents", summary="Список документів користувача та призначених на мультипідпис")
+@router.get("/my-documents", summary="Список активних документів користувача та призначених на мультипідпис")
 def get_my_documents(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Повертає документи власника та документи, де користувача включено до списку співпідписантів."""
-    all_docs = db.query(models.Document).order_by(models.Document.id.desc()).all()
+    """Повертає активні документи власника та документи, де користувача включено до списку співпідписантів."""
+    all_docs = db.query(models.Document).filter(models.Document.is_deleted == False).order_by(models.Document.id.desc()).all()  # noqa: E712
     result = []
     for doc in all_docs:
         allowed_list = [x.strip() for x in (doc.allowed_signers or "").split(",") if x.strip()]
@@ -449,13 +500,13 @@ def get_my_documents(
     return result
 
 
-@router.delete("/{doc_id}", summary="Видалити документ")
+@router.delete("/{doc_id}", summary="Архівувати (приховати) документ користувача без видалення записів аудиту")
 def delete_document(
     doc_id: int,
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Видалення документа власником та оновлення геш-ланцюга."""
+    """М'яке видалення документа власником зі збереженням незмінності append-only журналу підписів."""
     doc = db.query(models.Document).filter(
         models.Document.id == doc_id,
         models.Document.owner_id == current_user.id
@@ -464,28 +515,10 @@ def delete_document(
     if not doc:
         raise HTTPException(status_code=404, detail="Документ не знайдено або немає доступу.")
 
-    db.query(models.Signature).filter(models.Signature.document_id == doc_id).delete()
-    db.delete(doc)
-    db.flush()
-
-    remaining_sigs = db.query(models.Signature).order_by(models.Signature.id.asc()).all()
-    prev = GENESIS_HASH
-    for s in remaining_sigs:
-        s.prev_hash = prev
-        s.record_hash = s.calculate_record_hash()
-        prev = s.record_hash
-
+    doc.is_deleted = True
     db.commit()
 
-    upload_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
-    file_path = os.path.join(upload_dir, f"{doc.id}_{doc.filename}")
-    if os.path.exists(file_path):
-        try:
-            os.remove(file_path)
-        except Exception:
-            pass
-
-    return {"message": "Документ успішно видалено."}
+    return {"message": "Документ переміщено до архіву (записи у незмінному журналі аудиту збережено)."}
 
 
 @router.get("/download/{doc_id}", summary="Завантажити документ")
@@ -495,7 +528,10 @@ def download_document(
     db: Session = Depends(get_db)
 ):
     """Завантаження файлу документа власником або співпідписантом."""
-    doc = db.query(models.Document).filter(models.Document.id == doc_id).first()
+    doc = db.query(models.Document).filter(
+        models.Document.id == doc_id,
+        models.Document.is_deleted == False  # noqa: E712
+    ).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Документ не знайдено.")
 
@@ -503,7 +539,8 @@ def download_document(
     if doc.owner_id != current_user.id and current_user.username.lower() not in allowed_list:
         raise HTTPException(status_code=403, detail="У вас немає доступу до цього документа.")
 
-    upload_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
+    default_uploads = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
+    upload_dir = os.environ.get("EDS_UPLOAD_DIR", default_uploads)
     file_path = os.path.join(upload_dir, f"{doc.id}_{doc.filename}")
 
     if not os.path.exists(file_path):

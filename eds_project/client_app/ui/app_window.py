@@ -436,8 +436,13 @@ class AppWindow(ctk.CTk):
                     shutil.copy2(self.sign_doc_path, dest_doc_path)
 
                 FileUtils.write_file_bytes(dest_sig_path, signature)
+                ok_tsa, tsa_b64, tsa_time = self.api.request_timestamp(signature)
+                tsa_note = ""
+                if ok_tsa and tsa_b64:
+                    FileUtils.write_file_bytes(f"{dest_sig_path}.tsr", base64.b64decode(tsa_b64))
+                    tsa_note = f" | TSA RFC 3161: {tsa_time[:19]} UTC (.tsr)"
                 self.lbl_sign_status.configure(
-                    text=f"✅ Підпис ({algo_used}, {len(signature)} байт) успішно створено!\nЗбережено файл: {dest_sig_path}",
+                    text=f"✅ Підпис ({algo_used}, {len(signature)} байт) успішно створено!{tsa_note}\nЗбережено файл: {dest_sig_path}",
                     text_color="#51cf66"
                 )
             else:
@@ -461,6 +466,7 @@ class AppWindow(ctk.CTk):
                 allowed_str = self.entry_ms_allowed.get().strip() or None
                 sig_b64 = base64.b64encode(signature).decode("ascii")
                 auto_ms_path = f"{self.sign_doc_path}.multisig.json"
+                _, signing_tsa_b64, _ = self.api.request_timestamp(signature)
 
                 if self.api.token:
                     ok, srv_res = self.api.sign_multisig_on_server(
@@ -468,7 +474,8 @@ class AppWindow(ctk.CTk):
                         signature_b64=sig_b64,
                         certificate_pem=cert_pem,
                         role=role,
-                        allowed_signers=allowed_str
+                        allowed_signers=allowed_str,
+                        tsa_token_b64=signing_tsa_b64
                     )
                     if not ok:
                         self.lbl_sign_status.configure(text=f"{srv_res}", text_color="#ff6b6b")
@@ -501,7 +508,8 @@ class AppWindow(ctk.CTk):
                         signer_name=signer_name,
                         role=role,
                         certificate_pem=cert_pem,
-                        signature_bytes=signature
+                        signature_bytes=signature,
+                        tsa_token_b64=signing_tsa_b64
                     )
                     total_sigs = len(container.get("signatures", []))
                     self.lbl_sign_status.configure(
@@ -979,7 +987,7 @@ class AppWindow(ctk.CTk):
                     "  🛡️ АУДИТ БАЗИ ДАНИХ: ЦІЛІСНІСТЬ ПІДТВЕРДЖЕНО (100%)\n"
                     "============================================================\n"
                     f"• Висновок : {msg}\n"
-                    "• Метод    : Tamper-Evident SHA-256 Hash Chain\n"
+                    "• Метод    : Tamper-Evident HMAC-SHA256 Append-Only Chain\n"
                     "• Статус   : Жоден запис у таблиці signatures не був модифікований\n"
                     "             або видалений заднім числом.\n"
                 )

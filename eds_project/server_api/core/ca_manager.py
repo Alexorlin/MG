@@ -6,6 +6,7 @@ from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
 from cryptography.exceptions import InvalidSignature
+from .security import CA_KEY_PASSPHRASE
 
 
 class CertificateAuthority:
@@ -14,7 +15,7 @@ class CertificateAuthority:
     def __init__(self, storage_dir: Optional[str] = None):
         if storage_dir is None:
             base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            storage_dir = os.path.join(base_dir, "ca_storage")
+            storage_dir = os.environ.get("EDS_CA_STORAGE_DIR", os.path.join(base_dir, "ca_storage"))
 
         self.storage_dir = storage_dir
         os.makedirs(self.storage_dir, exist_ok=True)
@@ -26,10 +27,23 @@ class CertificateAuthority:
         self.ca_cert = None
         self._initialize_root_ca()
 
+    def _save_encrypted_ca_key(self):
+        with open(self.ca_key_path, "wb") as f:
+            f.write(self.ca_key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.BestAvailableEncryption(CA_KEY_PASSPHRASE)
+            ))
+
     def _initialize_root_ca(self):
         if os.path.exists(self.ca_key_path) and os.path.exists(self.ca_cert_path):
             with open(self.ca_key_path, "rb") as f:
-                self.ca_key = serialization.load_pem_private_key(f.read(), password=None)
+                raw_key = f.read()
+            try:
+                self.ca_key = serialization.load_pem_private_key(raw_key, password=CA_KEY_PASSPHRASE)
+            except TypeError:
+                self.ca_key = serialization.load_pem_private_key(raw_key, password=None)
+                self._save_encrypted_ca_key()
             with open(self.ca_cert_path, "rb") as f:
                 self.ca_cert = x509.load_pem_x509_certificate(f.read())
         else:
@@ -78,13 +92,7 @@ class CertificateAuthority:
         )
 
         self.ca_cert = builder.sign(self.ca_key, hashes.SHA256())
-
-        with open(self.ca_key_path, "wb") as f:
-            f.write(self.ca_key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=serialization.NoEncryption()
-            ))
+        self._save_encrypted_ca_key()
 
         with open(self.ca_cert_path, "wb") as f:
             f.write(self.ca_cert.public_bytes(serialization.Encoding.PEM))
@@ -228,6 +236,8 @@ class CertificateAuthority:
             serial_raw = item["serial_number"]
             serial_int = int(serial_raw, 16) if isinstance(serial_raw, str) and not serial_raw.isdigit() else int(serial_raw)
             rev_date = item.get("revocation_date") or now
+            if rev_date.tzinfo is None:
+                rev_date = rev_date.replace(tzinfo=datetime.timezone.utc)
 
             revoked_cert = (
                 x509.RevokedCertificateBuilder()

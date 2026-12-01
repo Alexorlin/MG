@@ -1,9 +1,12 @@
 import os
-from datetime import datetime, timezone
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-_DB_PASSWORD = os.environ.get("EDS_DB_PASSWORD", "")
+try:
+    from core.security import DB_PASSWORD as _DB_PASSWORD
+except ImportError:
+    from ..core.security import DB_PASSWORD as _DB_PASSWORD
+
 _DEFAULT_DB_URL = f"postgresql://postgres:{_DB_PASSWORD}@localhost:5432/eds_db"
 SQLALCHEMY_DATABASE_URL = os.environ.get("DATABASE_URL", _DEFAULT_DB_URL)
 
@@ -26,8 +29,10 @@ Base = declarative_base()
 
 
 def auto_migrate_schema():
-    """Перевірка та синхронізація схеми таблиць бази даних."""
+    """Перевірка схеми таблиць БД та безпечна ініціалізація облікового запису адміністратора."""
     migrations = [
+        ("users", "is_admin", "BOOLEAN DEFAULT FALSE"),
+        ("users", "is_active", "BOOLEAN DEFAULT TRUE"),
         ("users", "key_algorithm", "VARCHAR(32) DEFAULT 'RSA-2048'"),
         ("users", "certificate_pem", "TEXT"),
         ("users", "cert_serial", "VARCHAR(64)"),
@@ -36,6 +41,7 @@ def auto_migrate_schema():
         ("documents", "file_size", "BIGINT"),
         ("documents", "allowed_signers", "TEXT"),
         ("documents", "multisig_json", "TEXT"),
+        ("documents", "is_deleted", "BOOLEAN DEFAULT FALSE"),
         ("signatures", "algorithm", "VARCHAR(32) DEFAULT 'RSA-2048'"),
         ("signatures", "prev_hash", "VARCHAR(64) DEFAULT '0000000000000000000000000000000000000000000000000000000000000000'"),
         ("signatures", "record_hash", "VARCHAR(64) DEFAULT ''"),
@@ -63,40 +69,58 @@ def auto_migrate_schema():
         pass
 
     try:
-        from .models import Signature
-        from .hash_chain import GENESIS_HASH, verify_chain_integrity
+        from .models import User, Signature
+        from .hash_chain import GENESIS_HASH
+        from core import security
 
         db = SessionLocal()
         try:
+            admin_user = db.query(User).filter(
+                User.username == security.ADMIN_BOOTSTRAP_USERNAME
+            ).first()
+
+            creds_missing = not os.path.exists(security.ADMIN_CREDENTIALS_FILE)
+
+            if not admin_user:
+                admin_user = User(
+                    username=security.ADMIN_BOOTSTRAP_USERNAME,
+                    password_hash=security.get_password_hash(security.ADMIN_BOOTSTRAP_PASSWORD),
+                    is_admin=True,
+                    is_active=True,
+                    key_algorithm="RSA-4096"
+                )
+                db.add(admin_user)
+                db.commit()
+            elif creds_missing or not admin_user.is_admin:
+                admin_user.is_admin = True
+                admin_user.is_active = True
+                if creds_missing:
+                    admin_user.password_hash = security.get_password_hash(security.ADMIN_BOOTSTRAP_PASSWORD)
+                db.commit()
+
+            if creds_missing and not os.environ.get("EDS_ADMIN_PASSWORD"):
+                os.makedirs(os.path.dirname(security.ADMIN_CREDENTIALS_FILE), exist_ok=True)
+                with open(security.ADMIN_CREDENTIALS_FILE, "w", encoding="utf-8") as f:
+                    f.write(
+                        "Локальні облікові дані адміністратора EDS (файл виключено з Git):\n"
+                        f"Username: {security.ADMIN_BOOTSTRAP_USERNAME}\n"
+                        f"Password: {security.ADMIN_BOOTSTRAP_PASSWORD}\n"
+                    )
+                print(
+                    f"\n[SECURITY] Згенеровано унікальний пароль для '{security.ADMIN_BOOTSTRAP_USERNAME}': "
+                    f"{security.ADMIN_BOOTSTRAP_PASSWORD}\n"
+                    f"[SECURITY] Збережено локально у: {security.ADMIN_CREDENTIALS_FILE}\n"
+                )
+            elif os.path.exists(security.ADMIN_CREDENTIALS_FILE):
+                print(f"[SECURITY] Локальні дані адміністратора '{security.ADMIN_BOOTSTRAP_USERNAME}': {security.ADMIN_CREDENTIALS_FILE}")
+
             sigs = db.query(Signature).order_by(Signature.id.asc()).all()
-            seen_pairs = set()
-            removed_dups = False
-            kept_sigs = []
-            for s in sigs:
-                pair_key = (s.document_id, s.user_id)
-                if s.document_id is not None and s.user_id is not None and pair_key in seen_pairs:
-                    db.delete(s)
-                    removed_dups = True
-                else:
-                    seen_pairs.add(pair_key)
-                    kept_sigs.append(s)
-
-            if removed_dups:
-                db.flush()
-                sigs = kept_sigs
-
-            is_valid, _, _ = verify_chain_integrity(db)
-            if sigs and (removed_dups or any(not s.record_hash for s in sigs) or not is_valid):
+            if sigs and any(not s.record_hash for s in sigs):
                 prev = GENESIS_HASH
                 for s in sigs:
-                    if not s.algorithm:
-                        s.algorithm = "RSA-2048"
-                    if not s.timestamp:
-                        s.timestamp = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
-                    elif s.timestamp.tzinfo is not None:
-                        s.timestamp = s.timestamp.replace(tzinfo=None, microsecond=0)
-                    s.prev_hash = prev
-                    s.record_hash = s.calculate_record_hash()
+                    if not s.record_hash:
+                        s.prev_hash = prev
+                        s.record_hash = s.calculate_record_hash()
                     prev = s.record_hash
                 db.commit()
         finally:

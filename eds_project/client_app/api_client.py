@@ -1,4 +1,5 @@
 import os
+import base64
 import requests
 from typing import Tuple, Any, Optional
 
@@ -67,18 +68,40 @@ class ApiClient:
         except Exception as e:
             return False, f"Помилка: {e}"
 
+    def request_timestamp(self, signature_bytes: bytes) -> Tuple[bool, Optional[str], Optional[str]]:
+        """Запитує у служби TSA підписаний ASN.1 DER TimeStampToken (RFC 3161) у момент створення підпису."""
+        url = f"{self.base_url}/docs/tsa/stamp"
+        sig_b64 = base64.b64encode(signature_bytes).decode("ascii")
+        try:
+            response = requests.post(url, data={"signature_b64": sig_b64}, timeout=5)
+            response.raise_for_status()
+            data = response.json()
+            return True, data.get("tsa_token_b64"), data.get("tsa_timestamp")
+        except Exception:
+            return False, None, None
+
     def verify_document(self, doc_path: str, sig_path: str) -> Tuple[bool, str]:
         if not self.token:
             return False, "Ви не авторизовані. Будь ласка, увійдіть в систему."
 
         url = f"{self.base_url}/docs/verify-and-save"
+        tsr_path = f"{sig_path}.tsr"
         try:
             with open(doc_path, 'rb') as doc_file, open(sig_path, 'rb') as sig_file:
                 files = {
                     'file': (os.path.basename(doc_path), doc_file, 'application/octet-stream'),
                     'signature_file': (os.path.basename(sig_path), sig_file, 'application/octet-stream')
                 }
-                response = requests.post(url, headers=self._auth_headers(), files=files, timeout=20)
+                tsr_handle = None
+                if os.path.exists(tsr_path):
+                    tsr_handle = open(tsr_path, 'rb')
+                    files['tsa_token_file'] = (os.path.basename(tsr_path), tsr_handle, 'application/timestamp-reply')
+                try:
+                    response = requests.post(url, headers=self._auth_headers(), files=files, timeout=20)
+                finally:
+                    if tsr_handle is not None:
+                        tsr_handle.close()
+
                 response.raise_for_status()
                 data = response.json()
 
@@ -86,9 +109,9 @@ class ApiClient:
                 rec_hash = data.get("record_hash", "")
                 tsa_time = data.get("tsa_timestamp", "")
                 if rec_hash:
-                    msg += f"\n🔗 Блок Hash-Chain: {rec_hash[:16]}..."
+                    msg += f"\n🔗 Блок HMAC-Chain: {rec_hash[:16]}..."
                 if tsa_time:
-                    msg += f"\n⏱️ Штамп TSA: {tsa_time[:19]} UTC"
+                    msg += f"\n⏱️ Штамп TSA (RFC 3161): {tsa_time[:19]} UTC"
                 return True, msg
         except requests.exceptions.HTTPError as e:
             try:
@@ -105,7 +128,8 @@ class ApiClient:
         signature_b64: str,
         certificate_pem: str,
         role: str,
-        allowed_signers: Optional[str] = None
+        allowed_signers: Optional[str] = None,
+        tsa_token_b64: Optional[str] = None
     ) -> Tuple[bool, Any]:
         if not self.token:
             return False, "Ви не авторизовані. Увійдіть у свій акаунт у вкладці '🌐 Сервер та TSA'."
@@ -123,6 +147,8 @@ class ApiClient:
                 }
                 if allowed_signers:
                     data['allowed_signers'] = allowed_signers
+                if tsa_token_b64:
+                    data['tsa_token_b64'] = tsa_token_b64
 
                 response = requests.post(url, headers=self._auth_headers(), files=files, data=data, timeout=20)
                 response.raise_for_status()
@@ -221,24 +247,6 @@ class ApiClient:
                 detail = e.response.json().get("detail", "Сертифікат не знайдено")
             except Exception:
                 detail = "Сертифікат не знайдено"
-            return False, detail
-        except Exception as e:
-            return False, f"Помилка мережі: {e}"
-
-    def issue_certificate(self) -> Tuple[bool, Any]:
-        if not self.token:
-            return False, "Ви не авторизовані."
-
-        url = f"{self.base_url}/certs/issue"
-        try:
-            response = requests.post(url, headers=self._auth_headers(), timeout=10)
-            response.raise_for_status()
-            return True, response.json()
-        except requests.exceptions.HTTPError as e:
-            try:
-                detail = e.response.json().get("detail", "Помилка випуску сертифіката")
-            except Exception:
-                detail = "Помилка випуску сертифіката"
             return False, detail
         except Exception as e:
             return False, f"Помилка мережі: {e}"

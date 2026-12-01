@@ -6,7 +6,7 @@ from pydantic import BaseModel
 
 from db import models
 from core.ca_manager import get_ca
-from api.endpoints_auth import get_current_user, get_db
+from api.endpoints_auth import get_current_user, get_db, require_admin
 
 router = APIRouter(prefix="/certs", tags=["Центр сертифікації (X.509 PKI)"])
 
@@ -37,7 +37,7 @@ def get_my_certificate(
     if not current_user.certificate_pem:
         raise HTTPException(
             status_code=404,
-            detail="Сертифікат ще не згенеровано. Надішліть відкритий ключ на /certs/issue"
+            detail="Сертифікат ще не згенеровано. Зверніться до адміністратора CA (/certs/issue)."
         )
 
     is_revoked = False
@@ -61,9 +61,11 @@ def get_my_certificate(
 @router.post("/issue", tags=["Admin"], summary="Адміністративний перевипуск сертифіката X.509")
 def issue_certificate_for_user(
     username: str,
+    new_public_key_pem: Optional[str] = None,
+    admin_user: models.User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
-    """Випуск або перевипуск сертифіката X.509 для вказаного користувача адміністратором CA."""
+    """Випуск або перевипуск сертифіката X.509 виключно авторизованим адміністратором Root CA."""
     target_user = db.query(models.User).filter(models.User.username == username).first()
     if not target_user:
         raise HTTPException(
@@ -71,7 +73,8 @@ def issue_certificate_for_user(
             detail=f"Користувача з логіном '{username}' не знайдено в базі даних."
         )
 
-    if not target_user.public_key_pem:
+    pub_pem_to_certify = new_public_key_pem or target_user.public_key_pem
+    if not pub_pem_to_certify:
         raise HTTPException(
             status_code=400,
             detail=f"У профілі користувача '{username}' відсутній відкритий ключ!"
@@ -81,12 +84,14 @@ def issue_certificate_for_user(
     try:
         cert_pem, serial_hex, expires_at = ca.issue_user_certificate(
             username=target_user.username,
-            public_key_pem=target_user.public_key_pem,
+            public_key_pem=pub_pem_to_certify,
             days_valid=365
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Помилка випуску сертифіката: {e}")
 
+    if new_public_key_pem:
+        target_user.public_key_pem = new_public_key_pem
     target_user.certificate_pem = cert_pem
     target_user.cert_serial = serial_hex
     target_user.cert_expires_at = expires_at.replace(tzinfo=None, microsecond=0) if expires_at else None
@@ -96,7 +101,7 @@ def issue_certificate_for_user(
 
     return {
         "status": "success",
-        "message": f"✅ Сертифікат X.509 для користувача '{username}' успішно перевипущено адміністратором Root CA!",
+        "message": f"✅ Сертифікат X.509 для користувача '{username}' успішно випущено адміністратором '{admin_user.username}'!",
         "username": target_user.username,
         "serial_number": serial_hex,
         "expires_at": expires_at.isoformat(),
@@ -110,12 +115,12 @@ def revoke_certificate(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Анулювання сертифіката та внесення його серійного номера до реєстру CRL."""
+    """Анулювання сертифіката власником або адміністратором та внесення серійного номера до реєстру CRL."""
     user_with_cert = db.query(models.User).filter(models.User.cert_serial == request.serial_number).first()
     if not user_with_cert:
         raise HTTPException(status_code=404, detail="Сертифікат з таким серійним номером не знайдено.")
 
-    if user_with_cert.id != current_user.id:
+    if user_with_cert.id != current_user.id and not current_user.is_admin:
         raise HTTPException(status_code=403, detail="Ви можете відкликати лише власний сертифікат!")
 
     existing = db.query(models.CertificateRevocation).filter(
@@ -127,7 +132,7 @@ def revoke_certificate(
 
     revocation = models.CertificateRevocation(
         certificate_serial=request.serial_number,
-        user_id=current_user.id,
+        user_id=user_with_cert.id,
         revoked_at=datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0),
         reason=request.reason or "KeyCompromise"
     )

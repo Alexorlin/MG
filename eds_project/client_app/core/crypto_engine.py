@@ -106,15 +106,9 @@ class CryptoEngine:
 
         return "Unknown"
 
-    @classmethod
-    def sign_data(
-        cls,
-        data: bytes,
-        private_pem: bytes,
-        password: Optional[str | bytes] = None
-    ) -> bytes:
-        private_key = cls.load_private_key(private_pem, password=password)
-
+    @staticmethod
+    def sign_with_loaded_key(data: bytes, private_key) -> bytes:
+        """Формує ЕЦП уже завантаженим в оперативну пам'ять об'єктом приватного ключа."""
         if isinstance(private_key, RSAPrivateKey):
             return private_key.sign(
                 data,
@@ -131,16 +125,10 @@ class CryptoEngine:
         else:
             raise TypeError(f"Непідтримуваний тип закритого ключа для підпису: {type(private_key).__name__}")
 
-    @classmethod
-    def verify_signature(
-        cls,
-        data: bytes,
-        signature: bytes,
-        public_pem: bytes
-    ) -> bool:
+    @staticmethod
+    def verify_with_loaded_key(data: bytes, signature: bytes, public_key) -> bool:
+        """Перевіряє ЕЦП уже завантаженим в оперативну пам'ять об'єктом відкритого ключа."""
         try:
-            public_key = cls.load_public_key(public_pem)
-
             if isinstance(public_key, RSAPublicKey):
                 public_key.verify(
                     signature,
@@ -159,5 +147,28 @@ class CryptoEngine:
                 public_key.verify(signature, data)
                 return True
             return False
+        except (InvalidSignature, ValueError, TypeError):
+            return False
+
+    @classmethod
+    def sign_data(
+        cls,
+        data: bytes,
+        private_pem: bytes,
+        password: Optional[str | bytes] = None
+    ) -> bytes:
+        private_key = cls.load_private_key(private_pem, password=password)
+        return cls.sign_with_loaded_key(data, private_key)
+
+    @classmethod
+    def verify_signature(
+        cls,
+        data: bytes,
+        signature: bytes,
+        public_pem: bytes
+    ) -> bool:
+        try:
+            public_key = cls.load_public_key(public_pem)
+            return cls.verify_with_loaded_key(data, signature, public_key)
         except (InvalidSignature, ValueError, TypeError):
             return False

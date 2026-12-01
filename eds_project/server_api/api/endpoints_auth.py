@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from typing import Optional
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -8,7 +9,6 @@ from cryptography.hazmat.primitives import serialization
 
 from db import models
 from db.database import SessionLocal
-from db.hash_chain import GENESIS_HASH
 from core import security
 from core.ca_manager import get_ca
 from core.verify_logic import get_key_algorithm_name
@@ -48,7 +48,19 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     user = db.query(models.User).filter(models.User.username == username).first()
     if user is None:
         raise HTTPException(status_code=401, detail="Користувача не знайдено")
+    if not user.is_active:
+        raise HTTPException(status_code=403, detail="Обліковий запис деактивовано адміністратором")
     return user
+
+
+def require_admin(current_user: models.User = Depends(get_current_user)) -> models.User:
+    """Перевіряє наявність прав адміністратора системи (RBAC)."""
+    if not current_user.is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Доступ заборонено: операція дозволена виключно адміністратору системи."
+        )
+    return current_user
 
 
 @router.post("/register", status_code=status.HTTP_201_CREATED, summary="Реєстрація нового користувача та випуск X.509")
@@ -81,6 +93,8 @@ def register_user(user_data: UserCreate, db: Session = Depends(get_db)):
     new_user = models.User(
         username=user_data.username,
         password_hash=hashed_pwd,
+        is_admin=False,
+        is_active=True,
         public_key_pem=user_data.public_key_pem,
         key_algorithm=algo,
         certificate_pem=cert_pem,
@@ -113,37 +127,50 @@ def login_user(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = D
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    access_token = security.create_access_token(data={"sub": str(user.username)})
+    if not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Обліковий запис деактивовано адміністратором")
+
+    access_token = security.create_access_token(
+        data={"sub": str(user.username), "role": "admin" if user.is_admin else "user"}
+    )
     return {"access_token": access_token, "token_type": "bearer"}
 
 
-@router.delete("/users/{user_id}", tags=["Admin"], summary="Видалення користувача")
-def delete_user(user_id: int, db: Session = Depends(get_db)):
-    """Адміністративне видалення користувача та пов'язаних записів із перерахунком геш-ланцюга."""
+@router.delete("/users/{user_id}", tags=["Admin"], summary="Адміністративна деактивація користувача та відкликання сертифіката")
+def delete_user(
+    user_id: int,
+    admin_user: models.User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """Деактивує обліковий запис та анулює сертифікат у CRL без порушення append-only журналу підписів."""
     user = db.query(models.User).filter(models.User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="Користувача не знайдено")
+    if user.id == admin_user.id:
+        raise HTTPException(status_code=400, detail="Адміністратор не може деактивувати власний обліковий запис")
 
-    user_docs = db.query(models.Document.id).filter(models.Document.owner_id == user_id).all()
-    user_doc_ids = [d[0] for d in user_docs]
+    user.is_active = False
+    db.query(models.Document).filter(models.Document.owner_id == user_id).update(
+        {models.Document.is_deleted: True}, synchronize_session=False
+    )
 
-    if user_doc_ids:
-        db.query(models.Signature).filter(models.Signature.document_id.in_(user_doc_ids)).delete(synchronize_session=False)
-
-    db.query(models.Signature).filter(models.Signature.user_id == user_id).delete(synchronize_session=False)
-    db.query(models.Document).filter(models.Document.owner_id == user_id).delete(synchronize_session=False)
-    db.query(models.CertificateRevocation).filter(models.CertificateRevocation.user_id == user_id).delete(synchronize_session=False)
-
-    db.delete(user)
-    db.flush()
-
-    remaining_sigs = db.query(models.Signature).order_by(models.Signature.id.asc()).all()
-    prev = GENESIS_HASH
-    for s in remaining_sigs:
-        s.prev_hash = prev
-        s.record_hash = s.calculate_record_hash()
-        prev = s.record_hash
+    if user.cert_serial:
+        existing_rev = db.query(models.CertificateRevocation).filter(
+            models.CertificateRevocation.certificate_serial == user.cert_serial
+        ).first()
+        if not existing_rev:
+            db.add(models.CertificateRevocation(
+                certificate_serial=user.cert_serial,
+                user_id=user.id,
+                revoked_at=datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0),
+                reason="CessationOfOperation"
+            ))
 
     db.commit()
 
-    return {"message": f"Користувача з ID {user_id} та всі його дані успішно видалено, геш-ланцюг оновлено."}
+    return {
+        "message": (
+            f"Користувача ID={user_id} деактивовано адміністратором '{admin_user.username}', "
+            f"сертифікат внесено до CRL, записи в append-only журналі аудиту збережено."
+        )
+    }

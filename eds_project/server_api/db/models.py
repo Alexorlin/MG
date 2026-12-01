@@ -1,9 +1,11 @@
+import hmac
 import hashlib
 from datetime import datetime, timezone
 from typing import Optional, List
 from sqlalchemy import Integer, String, Text, Boolean, DateTime, ForeignKey, BigInteger
 from sqlalchemy.orm import relationship, Mapped, mapped_column
 from .database import Base
+from core.security import AUDIT_HMAC_KEY
 
 
 def _utc_now_naive() -> datetime:
@@ -11,12 +13,14 @@ def _utc_now_naive() -> datetime:
 
 
 class User(Base):
-    """ORM-модель користувача та його сертифіката X.509."""
+    """ORM-модель користувача, його ролі доступу та сертифіката X.509."""
     __tablename__ = "users"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     username: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
     password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
+    is_admin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     public_key_pem: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     key_algorithm: Mapped[Optional[str]] = mapped_column(String(32), default="RSA-2048", nullable=True)
     certificate_pem: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -41,13 +45,14 @@ class Document(Base):
     owner_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"))
     allowed_signers: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     multisig_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     owner: Mapped[Optional["User"]] = relationship("User", back_populates="documents")
     signatures: Mapped[List["Signature"]] = relationship("Signature", back_populates="document")
 
 
 class Signature(Base):
-    """ORM-модель запису підпису в журналі аудиту (Hash Chain + TSA)."""
+    """Незмінний append-only журнал аудиту підписів (HMAC-SHA256 Hash Chain + RFC 3161 TSA)."""
     __tablename__ = "signatures"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
@@ -65,18 +70,25 @@ class Signature(Base):
     document: Mapped[Optional["Document"]] = relationship("Document", back_populates="signatures")
     user: Mapped[Optional["User"]] = relationship("User", back_populates="signatures")
 
-    def calculate_record_hash(self) -> str:
+    def calculate_record_hash(self, hmac_key: Optional[bytes] = None) -> str:
+        """Обчислює HMAC-SHA256 від усіх полів запису аудиту із серверним секретним ключем."""
+        key = hmac_key if hmac_key is not None else AUDIT_HMAC_KEY
         ts_str = self.timestamp.strftime("%Y-%m-%d %H:%M:%S") if self.timestamp else ""
+        tsa_ts_str = self.tsa_timestamp.strftime("%Y-%m-%d %H:%M:%S") if self.tsa_timestamp else ""
+        valid_flag = "1" if self.is_valid else "0"
         payload = (
-            f"{self.prev_hash}:"
-            f"{self.document_id}:"
-            f"{self.user_id}:"
-            f"{self.algorithm}:"
-            f"{self.signature_data}:"
-            f"{ts_str}:"
+            f"{self.id}|"
+            f"{self.prev_hash}|"
+            f"{self.document_id}|"
+            f"{self.user_id}|"
+            f"{self.algorithm}|"
+            f"{self.signature_data}|"
+            f"{valid_flag}|"
+            f"{ts_str}|"
+            f"{tsa_ts_str}|"
             f"{self.tsa_token or ''}"
         )
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 class CertificateRevocation(Base):
