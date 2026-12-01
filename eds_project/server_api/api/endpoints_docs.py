@@ -466,7 +466,7 @@ def get_my_documents(
     db: Session = Depends(get_db)
 ):
     """Повертає активні документи власника та документи, де користувача включено до списку співпідписантів."""
-    all_docs = db.query(models.Document).filter(models.Document.is_deleted == False).order_by(models.Document.id.desc()).all()  # noqa: E712
+    all_docs = db.query(models.Document).filter(models.Document.is_deleted.is_(False)).order_by(models.Document.id.desc()).all()
     result = []
     for doc in all_docs:
         allowed_list = [x.strip() for x in (doc.allowed_signers or "").split(",") if x.strip()]
@@ -530,7 +530,7 @@ def download_document(
     """Завантаження файлу документа власником або співпідписантом."""
     doc = db.query(models.Document).filter(
         models.Document.id == doc_id,
-        models.Document.is_deleted == False  # noqa: E712
+        models.Document.is_deleted.is_(False)
     ).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Документ не знайдено.")

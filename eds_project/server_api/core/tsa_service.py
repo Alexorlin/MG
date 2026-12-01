@@ -286,7 +286,6 @@ class TimeStampingAuthority:
             signed_attrs = next(x for x in si_kids if x[0] == 0xA0)
             sig_oct = si_kids[-1][1]
 
-            # Перевірка атрибута messageDigest (OID 1.2.840.113549.1.9.4) усередині SignedAttributes
             expected_tst_digest = hashlib.sha256(tst_info_der).digest()
             found_msg_digest = None
             for _, attr_val, _ in _iter_der(signed_attrs[1]):

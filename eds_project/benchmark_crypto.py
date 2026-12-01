@@ -113,7 +113,6 @@ def run_crypto_benchmark() -> dict:
     sample_doc = test_payloads["10 KB"]
 
     for algo in algorithms:
-        # Warm-up генерації ключів
         for _ in range(3):
             CryptoEngine.generate_key_pair(algorithm=algo, password=None)
 
@@ -130,7 +129,6 @@ def run_crypto_benchmark() -> dict:
 
         priv_enc_pem, _ = CryptoEngine.generate_key_pair(algorithm=algo, password="2026_Pin_Code")
 
-        # Окремий замір десеріалізації PEM (щоб відокремити читання ключа від чистого часу підпису)
         pem_load_samples = []
         for _ in range(30):
             t0 = time.perf_counter()
@@ -170,7 +168,6 @@ def run_crypto_benchmark() -> dict:
     )
     print("-" * 102)
 
-    # Попередній прогрів (warm-up) усіх алгоритмів перед вимірюваннями підпису та верифікації
     for algo in algorithms:
         priv_obj, pub_obj = loaded_keys[algo]
         for _ in range(25):
@@ -182,7 +179,6 @@ def run_crypto_benchmark() -> dict:
         for algo in algorithms:
             priv_obj, pub_obj = loaded_keys[algo]
 
-            # Локальний warm-up на поточному буфері пам'яті
             for _ in range(3):
                 s_w = CryptoEngine.sign_with_loaded_key(payload, priv_obj)
                 CryptoEngine.verify_with_loaded_key(payload, s_w, pub_obj)

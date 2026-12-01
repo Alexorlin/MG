@@ -8,7 +8,9 @@ if current_dir not in sys.path:
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
 from db.database import engine, Base, auto_migrate_schema
-from db import models  # noqa: F401
+from db import models
+
+_ = models.User
 from api.endpoints_auth import router as auth_router
 from api.endpoints_docs import router as docs_router
 from api.endpoints_certs import router as certs_router

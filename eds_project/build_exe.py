@@ -13,7 +13,8 @@ def build():
     print("=" * 65)
 
     try:
-        import PyInstaller  # noqa: F401
+        import PyInstaller
+        _ = PyInstaller.__name__
         print("[1/2] PyInstaller знайдено.")
     except ImportError:
         print("[1/2] Встановлення PyInstaller...")

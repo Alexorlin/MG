@@ -94,7 +94,6 @@ class AppWindow(ctk.CTk):
                 text_color="#ff6b6b"
             )
 
-    # Вкладка 1: Генерація ключів
     def setup_gen_tab(self):
         container = ctk.CTkFrame(self.tab_gen, fg_color="transparent")
         container.pack(fill="both", expand=True, padx=20, pady=10)
@@ -248,7 +247,6 @@ class AppWindow(ctk.CTk):
         except Exception as e:
             self.lbl_gen_status.configure(text=f"❌ Помилка генерації: {e}", text_color="#ff6b6b")
 
-    # Вкладка 2: Підписання та мультипідпис
     def setup_sign_tab(self):
         self.sign_doc_path = None
         self.sign_key_path = None
@@ -521,7 +519,6 @@ class AppWindow(ctk.CTk):
         except Exception as e:
             self.lbl_sign_status.configure(text=f"❌ Помилка підписання: {e}", text_color="#ff6b6b")
 
-    # Вкладка 3: Локальна верифікація
     def setup_verify_tab(self):
         self.ver_doc_path = None
         self.ver_sig_path = None
@@ -628,7 +625,6 @@ class AppWindow(ctk.CTk):
             self.txt_ver_result.delete("1.0", "end")
             self.txt_ver_result.insert("1.0", f"❌ Помилка під час перевірки: {e}")
 
-    # Вкладка 4: Сервер та TSA
     def setup_server_tab(self):
         container = ctk.CTkFrame(self.tab_server, fg_color="transparent")
         container.pack(fill="both", expand=True, padx=20, pady=10)
@@ -835,7 +831,6 @@ class AppWindow(ctk.CTk):
         else:
             self.txt_srv_output.insert("1.0", f"❌ Помилка перевірки мультипідпису:\n{data}")
 
-    # Вкладка 5: Сертифікати та аудит БД
     def setup_certs_tab(self):
         container = ctk.CTkFrame(self.tab_certs, fg_color="transparent")
         container.pack(fill="both", expand=True, padx=20, pady=10)
@@ -1004,7 +999,6 @@ class AppWindow(ctk.CTk):
         else:
             self.txt_certs_audit.insert("1.0", f"❌ Помилка запиту аудиту: {data}")
 
-    # Вкладка 6: Мої документи
     def setup_history_tab(self):
         top_bar = ctk.CTkFrame(self.tab_history, fg_color="transparent")
         top_bar.pack(fill="x", padx=20, pady=10)
@@ -1111,7 +1105,6 @@ class AppWindow(ctk.CTk):
         else:
             self.lbl_history_status.configure(text=f"❌ Помилка: {msg}", text_color="#ff6b6b")
 
-    # Вкладка 7: Налаштування
     def setup_settings_tab(self):
         card = ctk.CTkFrame(self.tab_settings, corner_radius=10)
         card.pack(padx=30, pady=20, fill="x")
