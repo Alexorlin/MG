@@ -34,7 +34,7 @@ async def redirect_to_docs():
     return RedirectResponse(url="/docs")
 
 
-@app.get("/health", summary="Перевірка працездатності сервера")
+@app.get("/health", summary="Перевірка  сервера")
 async def health_check():
     return {
         "status": "online",
