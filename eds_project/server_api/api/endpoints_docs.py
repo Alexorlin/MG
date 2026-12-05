@@ -19,6 +19,17 @@ from api.endpoints_auth import get_current_user, get_db
 router = APIRouter(prefix="/docs", tags=["Документи, Підпис та Аудит"])
 
 
+def _ensure_document_integrity(doc: models.Document) -> None:
+    if not doc.verify_doc_mac():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"🚨 ТРИВОГА БЕЗПЕКИ: Виявлено несанкціоновану модифікацію маршруту погодження (ACL), "
+                f"контейнера мультипідпису або метаданих документа ID={doc.id} у базі даних!"
+            )
+        )
+
+
 @router.post("/tsa/stamp", summary="Отримати позначку часу ASN.1 DER TimeStampToken (RFC 3161) під час підписання")
 def create_tsa_stamp(signature_b64: str = Form(...)):
     """Формує підписаний службою часу ASN.1 DER TimeStampToken безпосередньо в момент накладання ЕЦП."""
@@ -74,8 +85,10 @@ async def verify_and_save_document(
     db_doc = db.query(models.Document).filter(models.Document.file_hash == file_hash).first()
 
     if db_doc:
+        _ensure_document_integrity(db_doc)
         if db_doc.is_deleted and db_doc.owner_id == current_user.id:
             db_doc.is_deleted = False
+            db_doc.doc_mac = db_doc.calculate_doc_mac()
             db.commit()
 
         existing_sig = db.query(models.Signature).filter(
@@ -133,6 +146,9 @@ async def verify_and_save_document(
             is_deleted=False
         )
         db.add(db_doc)
+        db.flush()
+        db.refresh(db_doc)
+        db_doc.doc_mac = db_doc.calculate_doc_mac()
         db.commit()
         db.refresh(db_doc)
 
@@ -178,7 +194,7 @@ async def sign_multisig_on_server(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Додавання підпису учасника до колективного мультипідпису документа з перевіркою ACL, X.509, CRL та TSA."""
+    """Додавання підпису учасника до колективного мультипідпису документа з перевіркою HMAC маршруту ACL, X.509, CRL та TSA."""
     doc_bytes = await file.read()
     try:
         sig_bytes = base64.b64decode(signature_b64)
@@ -192,6 +208,9 @@ async def sign_multisig_on_server(
         db.rollback()
         auto_migrate_schema()
         db_doc = db.query(models.Document).filter(models.Document.file_hash == file_hash).first()
+
+    if db_doc:
+        _ensure_document_integrity(db_doc)
 
     extra_signers = []
     if allowed_signers:
@@ -260,6 +279,9 @@ async def sign_multisig_on_server(
             is_deleted=False
         )
         db.add(db_doc)
+        db.flush()
+        db.refresh(db_doc)
+        db_doc.doc_mac = db_doc.calculate_doc_mac()
         db.commit()
         db.refresh(db_doc)
     else:
@@ -342,6 +364,7 @@ async def sign_multisig_on_server(
         container["signatures"] = existing_sigs
 
     db_doc.multisig_json = json.dumps(container, indent=2, ensure_ascii=False)
+    db_doc.doc_mac = db_doc.calculate_doc_mac()
     db.commit()
     db.refresh(db_doc)
 
@@ -388,11 +411,13 @@ async def verify_multisig_endpoint(
     multisig_file: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db)
 ):
-    """Комплексна перевірка всіх підписів колективного погодження документа."""
+    """Комплексна перевірка всіх підписів колективного погодження документа та цілісності запису документа в БД."""
     doc_bytes = await file.read()
     file_hash = hashlib.sha256(doc_bytes).hexdigest()
 
     db_doc = db.query(models.Document).filter(models.Document.file_hash == file_hash).first()
+    if db_doc:
+        _ensure_document_integrity(db_doc)
 
     multisig_raw = None
     if multisig_file is not None:
@@ -451,7 +476,7 @@ async def verify_multisig_endpoint(
 
 @router.get("/audit/verify-chain", summary="Перевірити цілісність append-only журналу аудиту (HMAC-SHA256)")
 def audit_verify_chain(db: Session = Depends(get_db)):
-    """Послідовна перевірка неперервності та кодів автентифікації HMAC-SHA256 у таблиці signatures."""
+    """Послідовна перевірка кодів автентифікації HMAC-SHA256 у таблицях documents, signatures та зовнішнього якоря."""
     is_valid, message, broken_id = verify_chain_integrity(db)
     return {
         "is_valid": is_valid,
@@ -469,26 +494,30 @@ def get_my_documents(
     all_docs = db.query(models.Document).filter(models.Document.is_deleted.is_(False)).order_by(models.Document.id.desc()).all()
     result = []
     for doc in all_docs:
-        allowed_list = [x.strip() for x in (doc.allowed_signers or "").split(",") if x.strip()]
+        mac_ok = doc.verify_doc_mac()
+        allowed_list = [x.strip() for x in (doc.allowed_signers or "").split(",") if x.strip()] if mac_ok else []
         is_owner = (doc.owner_id == current_user.id)
-        is_allowed_cosigner = current_user.username.lower() in [x.lower() for x in allowed_list]
+        is_allowed_cosigner = mac_ok and (current_user.username.lower() in [x.lower() for x in allowed_list])
 
-        if not (is_owner or is_allowed_cosigner):
+        if not (is_owner or is_allowed_cosigner or (not mac_ok and current_user.is_admin)):
             continue
 
-        status_str = "✅ Перевірено"
-        if doc.multisig_json:
-            try:
-                container = json.loads(doc.multisig_json)
-                sigs = container.get("signatures", [])
-                signed_names = [s.get("signer_name", "") for s in sigs]
-                total_expected = max(len(allowed_list), len(signed_names))
-                if current_user.username.lower() not in [sn.lower() for sn in signed_names]:
-                    status_str = f"⏳ Очікує вашого мультипідпису ({len(signed_names)}/{total_expected}): {', '.join(signed_names)}"
-                else:
-                    status_str = f"🤝 Мультипідпис ({len(signed_names)}/{total_expected}): {', '.join(signed_names)}"
-            except Exception:
-                pass
+        if not mac_ok:
+            status_str = "🚨 ПОРУШЕНО HMAC МЕТАДАНИХ / ACL У БД!"
+        else:
+            status_str = "✅ Перевірено"
+            if doc.multisig_json:
+                try:
+                    container = json.loads(doc.multisig_json)
+                    sigs = container.get("signatures", [])
+                    signed_names = [s.get("signer_name", "") for s in sigs]
+                    total_expected = max(len(allowed_list), len(signed_names))
+                    if current_user.username.lower() not in [sn.lower() for sn in signed_names]:
+                        status_str = f"⏳ Очікує вашого мультипідпису ({len(signed_names)}/{total_expected}): {', '.join(signed_names)}"
+                    else:
+                        status_str = f"🤝 Мультипідпис ({len(signed_names)}/{total_expected}): {', '.join(signed_names)}"
+                except Exception:
+                    pass
 
         result.append({
             "id": doc.id,
@@ -506,7 +535,7 @@ def delete_document(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """М'яке видалення документа власником зі збереженням незмінності append-only журналу підписів."""
+    """М'яке видалення документа власником зі збереженням HMAC-цілісності та незмінності append-only журналу підписів."""
     doc = db.query(models.Document).filter(
         models.Document.id == doc_id,
         models.Document.owner_id == current_user.id
@@ -515,7 +544,9 @@ def delete_document(
     if not doc:
         raise HTTPException(status_code=404, detail="Документ не знайдено або немає доступу.")
 
+    _ensure_document_integrity(doc)
     doc.is_deleted = True
+    doc.doc_mac = doc.calculate_doc_mac()
     db.commit()
 
     return {"message": "Документ переміщено до архіву (записи у незмінному журналі аудиту збережено)."}
@@ -527,13 +558,15 @@ def download_document(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Завантаження файлу документа власником або співпідписантом."""
+    """Завантаження файлу документа власником або легітимним співпідписантом із перевіркою HMAC маршруту ACL."""
     doc = db.query(models.Document).filter(
         models.Document.id == doc_id,
         models.Document.is_deleted.is_(False)
     ).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Документ не знайдено.")
+
+    _ensure_document_integrity(doc)
 
     allowed_list = [x.strip().lower() for x in (doc.allowed_signers or "").split(",") if x.strip()]
     if doc.owner_id != current_user.id and current_user.username.lower() not in allowed_list:

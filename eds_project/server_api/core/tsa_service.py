@@ -8,7 +8,6 @@ from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
-from cryptography.hazmat.primitives.serialization import pkcs7
 from cryptography.exceptions import InvalidSignature
 
 from .ca_manager import CertificateAuthority, get_ca
@@ -93,11 +92,17 @@ def _iter_der(buf: bytes) -> List[Tuple[int, bytes, bytes]]:
 
 
 class TimeStampingAuthority:
-    """Служба позначок часу TSA з формуванням ASN.1 DER CMS TimeStampToken (RFC 3161)."""
+    """Служба позначок часу TSA з формуванням ASN.1 DER CMS TimeStampToken (RFC 3161 / RFC 5816)."""
 
     TSA_POLICY_OID = "1.3.6.1.4.1.58557.1.1"
+    ID_SIGNED_DATA_OID = "1.2.840.113549.1.7.2"
+    ID_CT_TSTINFO_OID = "1.2.840.113549.1.9.16.1.4"
     SHA256_OID = "2.16.840.1.101.3.4.2.1"
+    RSA_SHA256_OID = "1.2.840.113549.1.1.11"
+    CONTENT_TYPE_ATTR_OID = "1.2.840.113549.1.9.3"
     MSG_DIGEST_ATTR_OID = "1.2.840.113549.1.9.4"
+    SIGNING_CERT_ATTR_OID = "1.2.840.113549.1.9.16.2.12"
+    SIGNING_CERT_V2_ATTR_OID = "1.2.840.113549.1.9.16.2.47"
 
     def __init__(
         self,
@@ -130,6 +135,18 @@ class TimeStampingAuthority:
                 encryption_algorithm=serialization.BestAvailableEncryption(TSA_KEY_PASSPHRASE)
             ))
 
+    def _has_rfc3161_critical_eku(self, cert_obj: x509.Certificate) -> bool:
+        try:
+            ext = cert_obj.extensions.get_extension_for_oid(x509.ExtensionOID.EXTENDED_KEY_USAGE)
+            ku = cert_obj.extensions.get_extension_for_oid(x509.ExtensionOID.KEY_USAGE).value
+            return (
+                bool(ext.critical)
+                and list(ext.value) == [ExtendedKeyUsageOID.TIME_STAMPING]
+                and not ku.key_encipherment
+            )
+        except Exception:
+            return False
+
     def _initialize_tsa(self):
         if os.path.exists(self.tsa_key_path) and os.path.exists(self.tsa_cert_path):
             with open(self.tsa_key_path, "rb") as f:
@@ -144,30 +161,35 @@ class TimeStampingAuthority:
                 cert_bytes = f.read()
                 self.tsa_cert = x509.load_pem_x509_certificate(cert_bytes)
                 self.tsa_cert_pem = cert_bytes.decode("utf-8")
+
+            is_valid_ca, _, _ = self.ca.validate_certificate(self.tsa_cert_pem)
+            if not is_valid_ca or not self._has_rfc3161_critical_eku(self.tsa_cert):
+                self._issue_tsa_cert_for_existing_key()
         else:
             self._generate_tsa_credentials()
 
-    def _generate_tsa_credentials(self):
-        self.tsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    def _issue_tsa_cert_for_existing_key(self):
         pub_pem = self.tsa_key.public_key().public_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PublicFormat.SubjectPublicKeyInfo
         )
-
         cert_pem, _, _ = self.ca.issue_user_certificate(
             username="EDS Official Time-Stamping Authority",
             public_key_pem=pub_pem,
             days_valid=1825,
             organization="EDS Document Management TSA Service",
-            extended_key_usages=[ExtendedKeyUsageOID.TIME_STAMPING]
+            extended_key_usages=[ExtendedKeyUsageOID.TIME_STAMPING],
+            eku_critical=True
         )
-
         self.tsa_cert_pem = cert_pem
         self.tsa_cert = x509.load_pem_x509_certificate(cert_pem.encode("utf-8"))
-        self._save_encrypted_tsa_key()
-
         with open(self.tsa_cert_path, "wb") as f:
             f.write(cert_pem.encode("utf-8"))
+
+    def _generate_tsa_credentials(self):
+        self.tsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self._save_encrypted_tsa_key()
+        self._issue_tsa_cert_for_existing_key()
 
     @staticmethod
     def _normalize_imprint_bytes(data_or_hash: bytes | str) -> bytes:
@@ -221,6 +243,73 @@ class TimeStampingAuthority:
             "gen_time_dt": dt,
         }
 
+    def _build_rfc3161_cms_der(self, tst_info_der: bytes) -> bytes:
+        """
+        Формує стандартний CMS SignedData (RFC 5652 / RFC 3161 / RFC 5816) із:
+        - CMSVersion = 3
+        - eContentType = id-ct-TSTInfo (1.2.840.113549.1.9.16.1.4)
+        - атрибутами contentType, messageDigest, signingCertificate та signingCertificateV2.
+        """
+        tsa_cert_der = self.tsa_cert.public_bytes(serialization.Encoding.DER)
+        cert_sha1 = hashlib.sha1(tsa_cert_der).digest()
+        cert_sha256 = hashlib.sha256(tsa_cert_der).digest()
+        tst_digest = hashlib.sha256(tst_info_der).digest()
+
+        issuer_der = self.tsa_cert.issuer.public_bytes()
+        general_names = _der_tlv(0x30, _der_tlv(0xA4, issuer_der))
+        issuer_serial = _der_tlv(0x30, general_names + _der_int(self.tsa_cert.serial_number))
+
+        ess_cert_id_v1 = _der_tlv(0x30, _der_tlv(0x04, cert_sha1) + issuer_serial)
+        signing_cert_v1 = _der_tlv(0x30, _der_tlv(0x30, ess_cert_id_v1))
+
+        ess_cert_id_v2 = _der_tlv(0x30, _der_tlv(0x04, cert_sha256) + issuer_serial)
+        signing_cert_v2 = _der_tlv(0x30, _der_tlv(0x30, ess_cert_id_v2))
+
+        attr_ct = _der_tlv(0x30, _der_oid(self.CONTENT_TYPE_ATTR_OID) + _der_tlv(0x31, _der_oid(self.ID_CT_TSTINFO_OID)))
+        attr_md = _der_tlv(0x30, _der_oid(self.MSG_DIGEST_ATTR_OID) + _der_tlv(0x31, _der_tlv(0x04, tst_digest)))
+        attr_sc1 = _der_tlv(0x30, _der_oid(self.SIGNING_CERT_ATTR_OID) + _der_tlv(0x31, signing_cert_v1))
+        attr_sc2 = _der_tlv(0x30, _der_oid(self.SIGNING_CERT_V2_ATTR_OID) + _der_tlv(0x31, signing_cert_v2))
+
+        sorted_attrs = sorted([attr_ct, attr_md, attr_sc1, attr_sc2])
+        attrs_body = b"".join(sorted_attrs)
+        attrs_set_der = _der_tlv(0x31, attrs_body)
+        signed_attrs_implicit = _der_tlv(0xA0, attrs_body)
+
+        signature_bytes = self.tsa_key.sign(attrs_set_der, padding.PKCS1v15(), hashes.SHA256())
+
+        alg_sha256 = _der_tlv(0x30, _der_oid(self.SHA256_OID) + _der_tlv(0x05, b""))
+        alg_rsa_sha256 = _der_tlv(0x30, _der_oid(self.RSA_SHA256_OID) + _der_tlv(0x05, b""))
+        sid = _der_tlv(0x30, issuer_der + _der_int(self.tsa_cert.serial_number))
+
+        signer_info = _der_tlv(
+            0x30,
+            _der_int(1)
+            + sid
+            + alg_sha256
+            + signed_attrs_implicit
+            + alg_rsa_sha256
+            + _der_tlv(0x04, signature_bytes)
+        )
+
+        encap_content_info = _der_tlv(
+            0x30,
+            _der_oid(self.ID_CT_TSTINFO_OID) + _der_tlv(0xA0, _der_tlv(0x04, tst_info_der))
+        )
+
+        signed_data = _der_tlv(
+            0x30,
+            _der_int(3)
+            + _der_tlv(0x31, alg_sha256)
+            + encap_content_info
+            + _der_tlv(0xA0, tsa_cert_der)
+            + _der_tlv(0x31, signer_info)
+        )
+
+        return _der_tlv(
+            0x30,
+            _der_oid(self.ID_SIGNED_DATA_OID) + _der_tlv(0xA0, signed_data)
+        )
+
     def create_timestamp_token(
         self,
         data_or_hash: bytes | str
@@ -231,32 +320,62 @@ class TimeStampingAuthority:
         serial_number = secrets.randbits(63) | 1
 
         tst_info_der = self._encode_tst_info_der(imprint_digest, serial_number, now)
-
-        cms_der = (
-            pkcs7.PKCS7SignatureBuilder()
-            .set_data(tst_info_der)
-            .add_signer(self.tsa_cert, self.tsa_key, hashes.SHA256())
-            .sign(
-                serialization.Encoding.DER,
-                [pkcs7.PKCS7Options.Binary, pkcs7.PKCS7Options.NoCapabilities]
-            )
-        )
+        cms_der = self._build_rfc3161_cms_der(tst_info_der)
 
         token_b64 = base64.b64encode(cms_der).decode("ascii")
         return token_b64, now, serial_number
+
+    @staticmethod
+    def _extract_ess_cert_hash(attr_set_bytes: bytes) -> Optional[bytes]:
+        set_items = _iter_der(attr_set_bytes)
+        if not set_items:
+            return None
+        sc_seq = _iter_der(set_items[0][1])
+        if not sc_seq:
+            return None
+        certs_seq = _iter_der(sc_seq[0][1])
+        if not certs_seq:
+            return None
+        ess_fields = _iter_der(certs_seq[0][1])
+        for tag, val, _ in ess_fields:
+            if tag == 0x04:
+                return val
+        return None
 
     def verify_timestamp_token(
         self,
         token_b64: str,
         data_or_hash: bytes | str
     ) -> Tuple[bool, str, Dict[str, Any]]:
-        """Верифікує ASN.1 DER CMS TimeStampToken (RFC 3161), сертифікат TSA та відбиток даних."""
+        """Верифікує ASN.1 DER CMS TimeStampToken (RFC 3161 / RFC 5816), сертифікат TSA та відбиток даних."""
         try:
             cms_der = base64.b64decode(token_b64.encode("ascii"))
-            certs = pkcs7.load_der_pkcs7_certificates(cms_der)
-            if not certs:
+            ci_tag, ci_val, _, _ = _read_der_tlv(cms_der, 0)
+            if ci_tag != 0x30:
+                return False, "TimeStampToken не є коректною структурою ContentInfo.", {}
+            ci_kids = _iter_der(ci_val)
+            if len(ci_kids) < 2 or _decode_der_oid(ci_kids[0][1]) != self.ID_SIGNED_DATA_OID:
+                return False, "Контейнер не є CMS SignedData (1.2.840.113549.1.7.2).", {}
+
+            _, sd_val, _, _ = _read_der_tlv(ci_kids[1][1], 0)
+            sd_kids = _iter_der(sd_val)
+
+            eci_kids = _iter_der(sd_kids[2][1])
+            econtent_oid = _decode_der_oid(eci_kids[0][1])
+            if econtent_oid != self.ID_CT_TSTINFO_OID:
+                return (
+                    False,
+                    f"Невірний eContentType ({econtent_oid}): стандарт RFC 3161 вимагає id-ct-TSTInfo ({self.ID_CT_TSTINFO_OID})!",
+                    {}
+                )
+            _, tst_info_der, _, _ = _read_der_tlv(eci_kids[1][1], 0)
+
+            certs_field = next((x for x in sd_kids if x[0] == 0xA0), None)
+            if certs_field is None or not certs_field[1]:
                 return False, "У контейнері TimeStampToken відсутній сертифікат X.509 служби TSA.", {}
-            tsa_cert_obj = certs[0]
+            cert_items = _iter_der(certs_field[1])
+            tsa_cert_der = cert_items[0][2]
+            tsa_cert_obj = x509.load_der_x509_certificate(tsa_cert_der)
             cert_pem = tsa_cert_obj.public_bytes(serialization.Encoding.PEM).decode("utf-8")
         except Exception as e:
             return False, f"Помилка декодування ASN.1 DER структури TimeStampToken: {e}", {}
@@ -266,38 +385,51 @@ class TimeStampingAuthority:
             return False, f"Сертифікат служби часу (TSA) недійсний: {cert_reason}", {}
 
         try:
-            eku = tsa_cert_obj.extensions.get_extension_for_oid(x509.ExtensionOID.EXTENDED_KEY_USAGE).value
-            if ExtendedKeyUsageOID.TIME_STAMPING not in eku:
-                return False, "Сертифікат TSA не містить розширення id-kp-timeStamping!", {}
+            eku_ext = tsa_cert_obj.extensions.get_extension_for_oid(x509.ExtensionOID.EXTENDED_KEY_USAGE)
+            if not eku_ext.critical or list(eku_ext.value) != [ExtendedKeyUsageOID.TIME_STAMPING]:
+                return False, "Сертифікат TSA повинен мати критичне розширення ExtendedKeyUsage = id-kp-timeStamping (RFC 3161 п. 2.3)!", {}
         except Exception:
             return False, "Відсутнє розширення ExtendedKeyUsage у сертифікаті TSA!", {}
 
         try:
-            _, ci_val, _, _ = _read_der_tlv(cms_der, 0)
-            ci_kids = _iter_der(ci_val)
-            _, sd_val, _, _ = _read_der_tlv(ci_kids[1][1], 0)
-            sd_kids = _iter_der(sd_val)
-
-            eci_kids = _iter_der(sd_kids[2][1])
-            _, tst_info_der, _, _ = _read_der_tlv(eci_kids[1][1], 0)
-
             si_set_kids = _iter_der(sd_kids[-1][1])
             si_kids = _iter_der(si_set_kids[0][1])
             signed_attrs = next(x for x in si_kids if x[0] == 0xA0)
             sig_oct = si_kids[-1][1]
 
             expected_tst_digest = hashlib.sha256(tst_info_der).digest()
+            found_content_type = None
             found_msg_digest = None
+            signing_cert_ok = False
+
             for _, attr_val, _ in _iter_der(signed_attrs[1]):
                 attr_parts = _iter_der(attr_val)
-                if len(attr_parts) >= 2 and _decode_der_oid(attr_parts[0][1]) == self.MSG_DIGEST_ATTR_OID:
+                if len(attr_parts) < 2:
+                    continue
+                attr_oid = _decode_der_oid(attr_parts[0][1])
+                if attr_oid == self.CONTENT_TYPE_ATTR_OID:
+                    set_items = _iter_der(attr_parts[1][1])
+                    if set_items:
+                        found_content_type = _decode_der_oid(set_items[0][1])
+                elif attr_oid == self.MSG_DIGEST_ATTR_OID:
                     set_items = _iter_der(attr_parts[1][1])
                     if set_items:
                         found_msg_digest = set_items[0][1]
-                        break
+                elif attr_oid == self.SIGNING_CERT_V2_ATTR_OID:
+                    ess_hash = self._extract_ess_cert_hash(attr_parts[1][1])
+                    if ess_hash == hashlib.sha256(tsa_cert_der).digest():
+                        signing_cert_ok = True
+                elif attr_oid == self.SIGNING_CERT_ATTR_OID:
+                    ess_hash = self._extract_ess_cert_hash(attr_parts[1][1])
+                    if ess_hash == hashlib.sha1(tsa_cert_der).digest():
+                        signing_cert_ok = True
 
+            if found_content_type != self.ID_CT_TSTINFO_OID:
+                return False, "Підписаний атрибут contentType не відповідає id-ct-TSTInfo!", {}
             if found_msg_digest != expected_tst_digest:
                 return False, "Невідповідність атрибута messageDigest вмісту структури TSTInfo!", {}
+            if not signing_cert_ok:
+                return False, "Відсутній або невалідний атрибут signingCertificate / signingCertificateV2 (RFC 3161 / RFC 5816)!", {}
 
             attrs_as_set = b"\x31" + signed_attrs[2][1:]
             tsa_cert_obj.public_key().verify(

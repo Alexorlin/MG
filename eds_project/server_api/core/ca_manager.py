@@ -106,7 +106,8 @@ class CertificateAuthority:
         public_key_pem: str | bytes,
         days_valid: int = 365,
         organization: str = "EDS Document Management",
-        extended_key_usages: Optional[List[Any]] = None
+        extended_key_usages: Optional[List[Any]] = None,
+        eku_critical: Optional[bool] = None
     ) -> Tuple[str, str, datetime.datetime]:
         public_key_bytes = public_key_pem.encode("utf-8") if isinstance(public_key_pem, str) else public_key_pem
         user_public_key = serialization.load_pem_public_key(public_key_bytes)
@@ -126,6 +127,9 @@ class CertificateAuthority:
             ExtendedKeyUsageOID.CLIENT_AUTH,
             ExtendedKeyUsageOID.EMAIL_PROTECTION,
         ]
+        is_tsa = (eku_list == [ExtendedKeyUsageOID.TIME_STAMPING])
+        if eku_critical is None:
+            eku_critical = is_tsa
 
         builder = (
             x509.CertificateBuilder()
@@ -140,7 +144,7 @@ class CertificateAuthority:
                 x509.KeyUsage(
                     digital_signature=True,
                     content_commitment=True,
-                    key_encipherment=is_rsa,
+                    key_encipherment=(is_rsa and not is_tsa),
                     data_encipherment=False,
                     key_agreement=False,
                     key_cert_sign=False,
@@ -150,7 +154,7 @@ class CertificateAuthority:
                 ),
                 critical=True,
             )
-            .add_extension(x509.ExtendedKeyUsage(eku_list), critical=False)
+            .add_extension(x509.ExtendedKeyUsage(eku_list), critical=eku_critical)
             .add_extension(
                 x509.AuthorityKeyIdentifier.from_issuer_public_key(self.ca_cert.public_key()),
                 critical=False,

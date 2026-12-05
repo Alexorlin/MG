@@ -42,6 +42,7 @@ def auto_migrate_schema():
         ("documents", "allowed_signers", "TEXT"),
         ("documents", "multisig_json", "TEXT"),
         ("documents", "is_deleted", "BOOLEAN DEFAULT FALSE"),
+        ("documents", "doc_mac", "VARCHAR(64) DEFAULT ''"),
         ("signatures", "algorithm", "VARCHAR(32) DEFAULT 'RSA-2048'"),
         ("signatures", "prev_hash", "VARCHAR(64) DEFAULT '0000000000000000000000000000000000000000000000000000000000000000'"),
         ("signatures", "record_hash", "VARCHAR(64) DEFAULT ''"),
@@ -69,8 +70,8 @@ def auto_migrate_schema():
         pass
 
     try:
-        from .models import User, Signature
-        from .hash_chain import GENESIS_HASH
+        from .models import User, Document, Signature
+        from .hash_chain import GENESIS_HASH, sync_chain_anchor_if_missing
         from core import security
 
         db = SessionLocal()
@@ -114,6 +115,13 @@ def auto_migrate_schema():
             elif os.path.exists(security.ADMIN_CREDENTIALS_FILE):
                 print(f"[SECURITY] Локальні дані адміністратора '{security.ADMIN_BOOTSTRAP_USERNAME}': {security.ADMIN_CREDENTIALS_FILE}")
 
+            docs = db.query(Document).order_by(Document.id.asc()).all()
+            if docs and any(not d.doc_mac for d in docs):
+                for d in docs:
+                    if not d.doc_mac:
+                        d.doc_mac = d.calculate_doc_mac()
+                db.commit()
+
             sigs = db.query(Signature).order_by(Signature.id.asc()).all()
             if sigs and any(not s.record_hash for s in sigs):
                 prev = GENESIS_HASH
@@ -123,6 +131,7 @@ def auto_migrate_schema():
                         s.record_hash = s.calculate_record_hash()
                     prev = s.record_hash
                 db.commit()
+            sync_chain_anchor_if_missing(db)
         finally:
             db.close()
     except Exception:

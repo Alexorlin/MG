@@ -34,7 +34,7 @@ class User(Base):
 
 
 class Document(Base):
-    """ORM-модель електронного документа та маршруту колективного підписання."""
+    """ORM-модель електронного документа та маршруту колективного підписання, захищена HMAC-SHA256."""
     __tablename__ = "documents"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
@@ -46,9 +46,29 @@ class Document(Base):
     allowed_signers: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     multisig_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    doc_mac: Mapped[str] = mapped_column(String(64), default="", nullable=False)
 
     owner: Mapped[Optional["User"]] = relationship("User", back_populates="documents")
     signatures: Mapped[List["Signature"]] = relationship("Signature", back_populates="document")
+
+    def calculate_doc_mac(self, hmac_key: Optional[bytes] = None) -> str:
+        """Обчислює HMAC-SHA256 від метаданих документа, списку ACL (allowed_signers), контейнера мультипідпису та статусу архівації."""
+        key = hmac_key if hmac_key is not None else AUDIT_HMAC_KEY
+        up_str = self.uploaded_at.strftime("%Y-%m-%d %H:%M:%S") if self.uploaded_at else ""
+        size_str = str(self.file_size) if self.file_size is not None else ""
+        owner_str = str(self.owner_id) if self.owner_id is not None else ""
+        del_flag = "1" if self.is_deleted else "0"
+        payload = (
+            f"doc|{self.id}|{self.filename}|{self.file_hash}|{size_str}|"
+            f"{up_str}|{owner_str}|{self.allowed_signers or ''}|"
+            f"{self.multisig_json or ''}|{del_flag}"
+        )
+        return hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def verify_doc_mac(self, hmac_key: Optional[bytes] = None) -> bool:
+        if not self.doc_mac:
+            return False
+        return hmac.compare_digest(self.doc_mac, self.calculate_doc_mac(hmac_key))
 
 
 class Signature(Base):

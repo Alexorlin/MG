@@ -150,9 +150,10 @@ def delete_user(
         raise HTTPException(status_code=400, detail="Адміністратор не може деактивувати власний обліковий запис")
 
     user.is_active = False
-    db.query(models.Document).filter(models.Document.owner_id == user_id).update(
-        {models.Document.is_deleted: True}, synchronize_session=False
-    )
+    user_docs = db.query(models.Document).filter(models.Document.owner_id == user_id).all()
+    for doc in user_docs:
+        doc.is_deleted = True
+        doc.doc_mac = doc.calculate_doc_mac()
 
     if user.cert_serial:
         existing_rev = db.query(models.CertificateRevocation).filter(
